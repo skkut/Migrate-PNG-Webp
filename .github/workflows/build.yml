@@ -108,7 +108,7 @@ jobs:
             release-assets/png2webp-windows.zip
             release-assets/png2webp-linux.tar.gz
             release-assets/png2webp-macos.tar.gz
-          body_path: build/release_notes_v1_1.md
+          body_path: build/release_notes_v1_2.md
           generate_release_notes: false
           draft: false
           prerelease: false

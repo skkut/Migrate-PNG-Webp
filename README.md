@@ -7,12 +7,20 @@ This utility is adapted from the [ComfyUI-SaveCompressed-Weppy](https://github.c
 ## Features
 
 - **WebP Compression**: Saves storage space by converting PNGs to compressed WebPs at customizable quality settings (default: 85% quality, lossy). >90% storage space saving compared to PNG files.
+- **Fast Encoding with Large-Image Fallback**: Uses libwebp's fast encoder method (about 15× faster than Pillow's default on 64 MP images). On very large images (roughly 140 MP and up — e.g. a 48 MP image upscaled 2× to 12032×15872), where the fast method can overflow VP8's 512 KB first-partition limit (`ValueError: encoding error 6`), encoding is retried automatically with a slower, more compact method.
+- **High-Resolution Support**: Converts images up to WebP's maximum of 16383 pixels per side (up to ~268 MP). Pillow's default decompression-bomb limit (~179 MP) is lifted so legitimate high-resolution upscales convert normally; images exceeding WebP's dimension limit are reported as errors before any pixel data is decoded.
 - **Metadata Preservation**: Extracts ComfyUI visual graph workflows and API prompts from PNG text chunks and embeds them into standard WebP EXIF tags (`Make` and `ImageDescription`), enabling ComfyUI to read workflows from the resulting WebP files via drag-and-drop.
 - **EXIF Size Protection**: Automatically filters out heavy base64 data URIs (like embedded input images or masks) from the workflow JSON to prevent EXIF chunk length overflows.
 - **Dry-run Mode**: Preview conversion operations, file count, and estimated space savings without writing any files or modifying directories.
 - **Safety Safeguards**: Default settings prevent files from being overwritten or deleted.
 - **Subdirectory Traversal**: Option to process folders recursively.
 - **Multiprocessing Support**: Accelerates image conversion using Python's `ProcessPoolExecutor`, scaling performance with multi-core CPUs.
+
+## Large Images and Troubleshooting
+
+- **Maximum size**: WebP cannot store an image wider or taller than 16383 px. Such PNGs are reported as `[ERROR] Failed to convert ...: image size WxH exceeds WebP's maximum of 16383 pixels per side.` and skipped; downscale them first.
+- **Very large lossy frames**: For images roughly 140 MP and larger, libwebp's fast encoder method (`method=0`) can fail with `encoding error 6` (`VP8_ENC_ERROR_PARTITION0_OVERFLOW`). The converter then retries with `method=2` and finally `method=4`, which is more compact but much slower (several minutes for a ~190 MP image). Normal-sized images never hit the fallback.
+- **Memory**: Each worker decodes its image before encoding, so processing very large images in parallel multiplies memory use. Use `-w 1` or `-w 2` for batches of 100+ MP images if RAM is limited.
 
 ## Requirements
 

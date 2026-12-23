@@ -18,6 +18,72 @@ except ImportError:
 TAG_MAKE = 0x010f
 TAG_IMAGE_DESCRIPTION = 0x010e
 
+# libwebp "method" controls compression effort. Pillow's default is 4, which
+# takes ~30 s for a single 64 MP image; method 0 encodes the same image in
+# ~2 s with only a few percent larger files.
+WEBP_METHOD = 0
+# Fast methods can overflow the VP8 512 KB first-partition limit on very
+# large frames (Pillow raises ValueError "encoding error 6", seen at ~140 MP
+# and up). Higher efforts pack modes more compactly, so a failed encode is
+# retried with these before giving up.
+WEBP_FALLBACK_METHODS = (2, 4)
+_PARTITION0_OVERFLOW = "encoding error 6"
+# libwebp supports at most 16383 pixels per side.
+WEBP_MAX_DIMENSION = 16383
+
+# Pillow refuses to open images above 2 x MAX_IMAGE_PIXELS (default ~179 MP)
+# as suspected decompression bombs, which rejects legitimate upscaled ComfyUI
+# outputs (e.g. a 2x 48 MP upscale is ~191 MP). Disable that heuristic and
+# enforce WebP's 16383 px/side limit explicitly before any pixel data is
+# decoded, so the maximum decoded size stays bounded (16383 x 16383).
+Image.MAX_IMAGE_PIXELS = None
+
+
+def _discard_failed_target(target, is_path):
+    """Remove a partial/empty output left behind by a failed encode."""
+    if is_path:
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+        return
+    try:
+        target.seek(0)
+        target.truncate(0)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def save_webp(img, target, *, quality, lossless=False, exif=None):
+    """Encode ``img`` to WebP at ``target`` (a path or binary file object).
+
+    Tries the fast :data:`WEBP_METHOD` first. If libwebp reports a VP8
+    first-partition overflow ("encoding error 6"), which can happen on very
+    large images at low-effort methods, retries with each entry of
+    :data:`WEBP_FALLBACK_METHODS`. Other errors propagate immediately.
+    """
+    is_path = isinstance(target, (str, bytes, os.PathLike))
+    methods = (WEBP_METHOD,) + tuple(
+        method for method in WEBP_FALLBACK_METHODS if method != WEBP_METHOD
+    )
+    for index, method in enumerate(methods):
+        save_args = {
+            'format': 'WEBP',
+            'quality': quality,
+            'lossless': lossless,
+            'method': method,
+        }
+        if exif is not None:
+            save_args['exif'] = exif
+        try:
+            img.save(target, **save_args)
+            return
+        except ValueError as exc:
+            _discard_failed_target(target, is_path)
+            if _PARTITION0_OVERFLOW not in str(exc) or index == len(methods) - 1:
+                raise
+
+
 def strip_binary_from_workflow(value):
     """
     Strips large base64-encoded/binary items from the ComfyUI workflow JSON
@@ -160,28 +226,29 @@ def convert_png_to_webp(png_path, quality=85, overwrite=False, delete_source=Fal
         
         # Load PNG and extract metadata
         with Image.open(png_path) as img:
+            if img.width > WEBP_MAX_DIMENSION or img.height > WEBP_MAX_DIMENSION:
+                print(
+                    f"[ERROR] Failed to convert {png_path.name}: image size "
+                    f"{img.width}x{img.height} exceeds WebP's maximum of "
+                    f"{WEBP_MAX_DIMENSION} pixels per side."
+                )
+                return "error", 0, 0
+
             prompt_raw = img.info.get('prompt')
             workflow_raw = img.info.get('workflow')
-            
+
             prompt_cleaned = clean_metadata(prompt_raw)
             workflow_cleaned = clean_metadata(workflow_raw)
-            
+
             has_metadata = (prompt_cleaned is not None) or (workflow_cleaned is not None)
-            
+
             if dry_run:
                 import io
                 temp_buffer = io.BytesIO()
                 exif_data = generate_webp_exif(img, prompt_cleaned, workflow_cleaned)
-                save_args = {
-                    'format': 'WEBP',
-                    'quality': quality,
-                    'lossless': False
-                }
-                if exif_data is not None:
-                    save_args['exif'] = exif_data
-                img.save(temp_buffer, **save_args)
+                save_webp(img, temp_buffer, quality=quality, exif=exif_data)
                 dest_size = temp_buffer.tell()
-                
+
                 if verbose:
                     meta_info = "with metadata" if has_metadata else "no metadata found"
                     preserve_info = ", preserve times" if preserve_timestamp else ""
@@ -189,22 +256,13 @@ def convert_png_to_webp(png_path, quality=85, overwrite=False, delete_source=Fal
                     pct = (size_diff / src_size * 100) if src_size > 0 else 0
                     print(f"[DRY-RUN] Would convert {png_path.name} -> {webp_path} ({meta_info}{preserve_info}, Est WebP: {dest_size/1024:.1f}KB, Saved: {size_diff/1024:.1f}KB / {pct:.1f}%)")
                 return "dry_run", src_size, dest_size
-                
+
             # Build Exif
             exif_data = generate_webp_exif(img, prompt_cleaned, workflow_cleaned)
-            
-            # Save as WebP
-            save_args = {
-                'format': 'WEBP',
-                'quality': quality,
-                'lossless': False
-            }
-            if exif_data is not None:
-                save_args['exif'] = exif_data
-                
+
             if not dry_run:
                 webp_path.parent.mkdir(parents=True, exist_ok=True)
-            img.save(webp_path, **save_args)
+            save_webp(img, webp_path, quality=quality, exif=exif_data)
             
         # Get destination file size
         dest_size = webp_path.stat().st_size
